@@ -17,6 +17,7 @@ if (process.env.SENTRY_DSN) {
 // â”€â”€ Security â”€â”€
 const helmet        = require('helmet');
 const rateLimit     = require('express-rate-limit');
+const { ipKeyGenerator } = require('express-rate-limit');
 const mongoSanitize = require('express-mongo-sanitize');
 
 const serviceRoutes  = require('./src/routes/services');
@@ -156,12 +157,13 @@ const apiLimiter = rateLimit({
     if (token) {
       try {
         const decoded = jwt.verify(token, JWT_SECRET);
-        return decoded.id || decoded.staffId || req.ip;
+        if (decoded.id || decoded.staffId) return decoded.id || decoded.staffId;
       } catch {
         // invalid/expired token -- fall through to IP
       }
     }
-    return req.ip;
+    // ipKeyGenerator safely buckets IPv6 addresses so rate limits can't be bypassed
+    return ipKeyGenerator(req.ip);
   },
 });
 
