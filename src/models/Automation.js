@@ -21,8 +21,12 @@ const automationSchema = new mongoose.Schema({
   endTime: { type: String, default: '' }, // Optional end time for the session
   timezone: { type: String, default: 'Africa/Lagos' }, // IANA timezone
 
-  // Reminder timing (how many days before, at what time)
+  // Reminder timing.
+  // `leadMinutes` is the current shape: how long before the service to send
+  // ("1 day before" = 1440). It is null on older records, which instead store
+  // a fixed clock time `atTime` some `daysBefore` days earlier.
   reminder: {
+    leadMinutes: { type: Number, default: null, min: 0 },
     daysBefore: { type: Number, default: 1 },
     atTime: { type: String, default: '10:00' }, // HH:mm
   },

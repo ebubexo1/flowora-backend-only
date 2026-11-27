@@ -1,4 +1,5 @@
 const axios = require('axios');
+const { getNextRun } = require('../utils/schedule');
 
 // Abstract messaging service that provides a unified interface for sending messages
 // through multiple channels (email, SMS, WhatsApp).
@@ -67,25 +68,12 @@ class MessagingService {
     }
   }
 
-  // Utility: generate next reminder date based on schedule
-  // For a Sunday 9am reminder with "remind 1 day before", this returns Saturday 10am (next occurrence)
+  // Utility: next reminder instant, in the church's own timezone.
+  // Delegates to the shared scheduler helpers so the API and the cron job
+  // can never compute two different answers.
   getNextReminderDate(automation) {
-    if (automation.trigger !== 'schedule') return null;
-
-    const { dayOfWeek, reminder, timezone } = automation;
-    const [reminderHour, reminderMin] = automation.reminder.atTime.split(':').map(Number);
-    const [, daysBefore] = [0, automation.reminder.daysBefore];
-
-    // Get next occurrence of the service day in the user's timezone
-    const now = new Date();
-    const daysUntilService = (dayOfWeek - now.getDay() + 7) % 7;
-    const daysUntilReminder = daysUntilService - daysBefore;
-
-    const date = new Date(now);
-    date.setDate(date.getDate() + (daysUntilReminder === 0 && now.getHours() * 60 + now.getMinutes() >= reminderHour * 60 + reminderMin ? 7 : daysUntilReminder));
-    date.setHours(reminderHour, reminderMin, 0, 0);
-
-    return date;
+    const next = getNextRun(new Date(), automation);
+    return next ? new Date(next.at) : null;
   }
 
   // Substitute template variables in a message

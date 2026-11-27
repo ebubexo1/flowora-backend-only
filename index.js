@@ -26,6 +26,7 @@ const invoiceRoutes  = require('./src/routes/invoices');
 const customerRoutes = require('./src/routes/customers');
 const waitlistRoutes = require('./src/routes/waitlist');
 const eventRoutes    = require('./src/routes/events');
+const attendanceRoutes = require('./src/routes/attendance');
 const automationRoutes = require('./src/routes/automations');
 const staffRoutes = require('./src/routes/staff');
 const Invoice        = require('./src/models/Invoice');
@@ -1375,6 +1376,7 @@ app.use('/api/invoices',  invoiceRoutes);
 app.use('/api/customers', customerRoutes);
 app.use('/api/waitlist',  waitlistRoutes);
 app.use('/api/events',    eventRoutes);
+app.use('/api/attendance', attendanceRoutes);
 app.use('/api/automations', automationRoutes);
 app.use('/api/staff', staffRoutes);
 app.use('/api/notifications', notificationRoutes);
@@ -1385,7 +1387,10 @@ if (process.env.SENTRY_DSN) {
 }
 
 // â”€â”€ SCHEDULED REMINDERS â”€â”€
-if (process.env.ENABLE_CRON === 'true') {
+// Scheduled jobs are ON by default so reminders and automations actually run
+// in production without extra setup. Set ENABLE_CRON=false to turn them off
+// (recommended for local development, so test data never sends real messages).
+if (process.env.ENABLE_CRON !== 'false') {
   cron.schedule('0 * * * *', async () => {
     try {
       const result = await runReminders();
