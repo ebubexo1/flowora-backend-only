@@ -6,6 +6,7 @@ const messagingService = require('./messagingService');
 const mongoose = require('mongoose');
 const { DAY_NAMES } = require('../utils/constants');
 const { getZonedParts, getDueState, getNextRun } = require('../utils/schedule');
+const { getPlan, resolvePlanId } = require('../middleware/plan');
 
 // Runs from the cron tick in index.js. Decides which automations are due in
 // the church's own timezone, sends them once per occurrence, and records every
@@ -38,7 +39,7 @@ class AutomationScheduler {
 
   async loadOwner(userId) {
     const User = mongoose.model('User');
-    return User.findById(userId).select('businessName name smsCredits whatsappCredits');
+    return User.findById(userId).select('businessName name plan trialEndsAt smsCredits whatsappCredits');
   }
 
   // ── Recurring reminders (service / programme) ──────────────────────────
@@ -233,16 +234,26 @@ class AutomationScheduler {
       let result;
       if (automation.channel === 'sms' || automation.channel === 'whatsapp') {
         const creditField = automation.channel === 'sms' ? 'smsCredits' : 'whatsappCredits';
-        const credits = owner ? owner[creditField] : null;
 
-        if (credits !== null && credits !== undefined && credits <= 0) {
+        // null/undefined means "never metered" on legacy rows. Fall back to the
+        // plan's own allowance so an old account cannot send for free forever.
+        const storedCredits = owner ? owner[creditField] : 0;
+        const planAllowance = owner
+          ? getPlan(resolvePlanId(owner)).messaging?.[automation.channel]
+          : 0;
+        const credits =
+          storedCredits === null || storedCredits === undefined
+            ? (typeof planAllowance === 'number' ? planAllowance : 0)
+            : storedCredits;
+
+        if (credits <= 0) {
           result = {
             status: 'skipped_no_credits',
             errorReason: `Monthly ${automation.channel.toUpperCase()} credit limit reached`,
           };
         } else {
           result = await this.messagingService.sendToCustomer(customer, automation.channel, messageContent);
-          if (result.status === 'sent' && credits !== null && credits !== undefined && owner) {
+          if (result.status === 'sent' && owner) {
             owner[creditField] = credits - 1;
             await owner.save();
           }

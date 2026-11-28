@@ -5,6 +5,7 @@ const Booking = require('../models/Booking');
 const Customer = require('../models/Customer');
 const mongoose = require('mongoose'); // User model is registered by index.js, not a separate file
 const requireAuth = require('../middleware/auth');
+const { checkMemberCapacity, memberLimitResponse } = require('../middleware/plan');
 
 // Aggregate unique customers from this provider's bookings.
 // Note: this is separate from the Customer model below -- it's a virtual
@@ -100,6 +101,14 @@ router.post('/public/:ownerId', publicJoinLimiter, async (req, res) => {
     const owner = await findOwnerByIdentifier(User, req.params.ownerId);
     if (!owner) return res.status(404).json({ error: 'This registration link is invalid.' });
 
+    const capacity = await checkMemberCapacity(owner);
+    if (!capacity.allowed) {
+      return res.status(403).json({
+        error: `${owner.businessName || 'This church'} has reached its member limit. Please contact the church office.`,
+        code: 'MEMBER_LIMIT',
+      });
+    }
+
     const customer = await Customer.create({
       userId: owner._id,
       name: name.trim(),
@@ -141,6 +150,13 @@ router.post('/members', requireAuth, async (req, res) => {
   if (!name || !name.trim()) return res.status(400).json({ error: 'Name is required.' });
 
   try {
+    const User = mongoose.model('User');
+    const owner = await User.findById(req.user.id);
+    if (!owner) return res.status(404).json({ error: 'User not found' });
+
+    const capacity = await checkMemberCapacity(owner);
+    if (!capacity.allowed) return res.status(403).json(memberLimitResponse(capacity));
+
     const customer = await Customer.create({
       userId: req.user.id,
       name: name.trim(),

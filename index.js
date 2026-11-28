@@ -45,7 +45,7 @@ const axios          = require('axios');
 const bcrypt         = require('bcryptjs');
 const jwt            = require('jsonwebtoken');
 const mongoose       = require('mongoose');
-const { getPlan, getPlanList, buildSubscriptionSummary, requireFeature } = require('./src/middleware/plan');
+const { getPlan, getPlanList, buildSubscriptionSummary, requireFeature, resolvePlanId, getTrialInfo } = require('./src/middleware/plan');
 const notificationRoutes = require('./src/routes/notifications');
 const notify = require('./src/utils/notify');
 const cron = require('node-cron');
@@ -204,7 +204,11 @@ const userSchema = new mongoose.Schema({
   bankAccount:      { type: String, default: null },
   currency:         { type: String, default: null },
   timezone:         { type: String, default: null },
-  plan:             { type: String, enum: ['free', 'pro', 'business', 'paid'], default: 'free' },
+  // `pro`, `business` and `paid` are legacy ids kept so old accounts still
+  // load; resolvePlanId() maps them onto the church catalog.
+  plan:             { type: String, enum: ['free', 'trial', 'starter', 'growth', 'pro', 'business', 'paid'], default: 'trial' },
+  trialEndsAt:      { type: Date, default: null },
+  billingCycle:     { type: String, enum: ['monthly', 'annual', null], default: null },
   modules:          { type: [String], default: ['sales'] },
   role:             { type: String, enum: ['user', 'admin'], default: 'user' },
   lastLoginAt:      { type: Date, default: null },
@@ -409,7 +413,10 @@ const sendOTPEmail = async (email, otp) => {
   }
 };
 
-const formatUserResponse = (user) => ({
+const formatUserResponse = (user) => {
+  const planId = resolvePlanId(user);
+  const plan = getPlan(planId);
+  return {
   id:            user._id.toString(),
   email:         user.email,
   emailVerified: user.emailVerified,
@@ -424,15 +431,41 @@ const formatUserResponse = (user) => ({
   bankAccount:   user.bankAccount || null,
   currency:      user.currency || null,
   timezone:      user.timezone || null,
-  plan:          user.plan || 'free',
+  plan:          planId,
+  planName:      plan.name,
+  memberLimit:   plan.limits?.members ?? null,
+  trialEndsAt:   user.trialEndsAt || null,
+  trialDaysLeft: getTrialInfo(user).daysLeft,
+  billingCycle:  user.billingCycle || null,
+  smsCredits:      user.smsCredits ?? plan.messaging?.sms ?? 0,
+  whatsappCredits: user.whatsappCredits ?? plan.messaging?.whatsapp ?? 0,
   role:          user.role || 'user',
   payoutBankName:      user.payoutBankName || null,
   payoutAccountNumber: user.payoutAccountNumber || null,
   payoutAccountName:   user.payoutAccountName || null,
   payoutActive:        !!user.paystackSubaccountCode,
-});
+  };
+};
 
 // â”€â”€ Health check â”€â”€
+// Applies a purchased plan, resetting the trial and topping up the monthly
+// message allowance. Shared by the verify endpoint and the Paystack webhook so
+// the two cannot drift apart.
+const applyPlanToUser = async (user, planId, billingCycle = 'monthly') => {
+  const resolvedId = resolvePlanId(planId);
+  const plan = getPlan(resolvedId);
+  user.plan = resolvedId;
+  user.trialEndsAt = null;
+  user.billingCycle = plan.price > 0 ? (billingCycle === 'annual' ? 'annual' : 'monthly') : null;
+
+  const allowance = plan.messaging || {};
+  user.smsCredits = typeof allowance.sms === 'number' ? allowance.sms : null;
+  user.whatsappCredits = typeof allowance.whatsapp === 'number' ? allowance.whatsapp : null;
+
+  await user.save();
+  return plan;
+};
+
 app.get('/', (req, res) => res.json({ status: 'Flowora API running' }));
 
 // â”€â”€ REGISTER â”€â”€
@@ -471,7 +504,12 @@ app.post('/api/auth/register', async (req, res) => {
         businessName: businessName.trim(),
         slug,
         passwordHash,
-        plan: 'free',
+        plan: 'trial',
+        trialEndsAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+        // Explicit zeroes, not null: null historically meant "unmetered".
+        smsCredits: 0,
+        whatsappCredits: 0,
+        modules: ['home', 'sales', 'customers', 'attendance', 'events', 'communications', 'reports', 'expenses', 'settings'],
         otpHash,
         otpExpiry,
         referralCode,
@@ -1172,10 +1210,15 @@ app.get('/api/subscription', requireAuth, async (req, res) => {
 });
 
 app.post('/api/subscription/upgrade', requireAuth, async (req, res) => {
-  const { planId, callbackUrl } = req.body;
+  const { planId, billing, callbackUrl } = req.body;
   if (!planId) return res.status(400).json({ error: 'planId is required' });
+
+  const billingCycle = billing === 'annual' ? 'annual' : 'monthly';
   const plan = getPlanList().find((p) => p.id === planId);
   if (!plan) return res.status(400).json({ error: 'Invalid plan selected' });
+
+  const amount = billingCycle === 'annual' ? plan.annualPrice : plan.price;
+  if (!amount) return res.status(400).json({ error: 'This plan cannot be billed that way' });
 
   try {
     const user = await User.findById(req.user.id);
@@ -1183,18 +1226,23 @@ app.post('/api/subscription/upgrade', requireAuth, async (req, res) => {
 
     if (plan.price === 0) {
       user.plan = planId;
+      user.trialEndsAt = null;
       await user.save();
       await notify(user._id, 'Subscription updated', `You're now on the ${plan.name || planId} plan.`, 'subscription');
       return res.json({ success: true, subscription: await buildSubscriptionSummary(req.user.id), user: formatUserResponse(user) });
     }
 
+    if (!PAYSTACK_SECRET_KEY) {
+      return res.status(503).json({ error: 'Payments are not configured yet. Please contact support.' });
+    }
+
     const reference = `sub-${user._id}-${Date.now()}`;
     const payload = {
       email:        user.email,
-      amount:       Math.round(plan.price * 100),
+      amount:       Math.round(amount * 100),
       reference,
       callback_url: callbackUrl || process.env.FRONTEND_URL,
-      metadata:     { type: 'subscription', planId, userId: user._id.toString() },
+      metadata:     { type: 'subscription', planId, billing: billingCycle, userId: user._id.toString() },
     };
 
     const { data } = await axios.post(
@@ -1226,15 +1274,11 @@ app.get('/api/subscription/verify/:reference', requireAuth, async (req, res) => 
         { headers: { Authorization: `Bearer ${PAYSTACK_SECRET_KEY}` } }
       );
       const planId = data?.data?.metadata?.planId;
+      const billingCycle = data?.data?.metadata?.billing || 'monthly';
       if (planId) {
         const user = await User.findById(req.user.id);
-        user.plan = planId;
-        if (planId === 'paid') {
-          user.smsCredits = 150;
-          user.whatsappCredits = 60;
-        }
-        await user.save();
-        const plan = getPlanList().find((p) => p.id === planId);
+        await applyPlanToUser(user, planId, billingCycle);
+        const plan = getPlan(planId);
         await notify(user._id, 'Subscription upgraded', `Payment received - you're now on the ${plan?.name || planId} plan.`, 'subscription');
         await rewardReferrer(req.user.id, (data?.data?.amount || 0) / 100);
         return res.json({ success: true, subscription: await buildSubscriptionSummary(req.user.id), user: formatUserResponse(user) });
@@ -1328,8 +1372,11 @@ app.post('/webhook/paystack', (req, res, next) => {
       console.log(`Payment confirmed: ${amount / 100} ref: ${reference}`);
 
       if (metadata?.type === 'subscription' && metadata?.userId && metadata?.planId) {
-        await User.findByIdAndUpdate(metadata.userId, { plan: metadata.planId });
-        console.log(`Subscription upgraded via webhook: user ${metadata.userId} -> ${metadata.planId}`);
+        const user = await User.findById(metadata.userId);
+        if (user) {
+          await applyPlanToUser(user, metadata.planId, metadata.billing || 'monthly');
+          console.log(`Subscription upgraded via webhook: user ${metadata.userId} -> ${user.plan}`);
+        }
         await rewardReferrer(metadata.userId, (amount || 0) / 100);
 
       } else if (metadata?.ticketId || (reference && reference.startsWith('event-ticket-'))) {
@@ -1422,16 +1469,21 @@ if (process.env.ENABLE_CRON !== 'false') {
     }
   });
 
-    // Monthly messaging-credit reset for Paid-plan users, checked daily at midnight
+    // Monthly messaging-credit reset, checked daily at midnight and applied
+    // on the 1st. Each paid plan tops up to its own allowance.
   cron.schedule('0 0 * * *', async () => {
     try {
       const now = new Date();
       if (now.getDate() !== 1) return;
-      const result = await User.updateMany(
-        { plan: 'paid' },
-        { $set: { smsCredits: 150, whatsappCredits: 60 } }
-      );
-      console.log(`[cron] Reset messaging credits for ${result.modifiedCount} Paid-plan user(s)`);
+      let modified = 0;
+      for (const plan of getPlanList()) {
+        const result = await User.updateMany(
+          { plan: plan.id },
+          { $set: { smsCredits: plan.messaging?.sms ?? null, whatsappCredits: plan.messaging?.whatsapp ?? null } }
+        );
+        modified += result.modifiedCount;
+      }
+      console.log(`[cron] Reset messaging credits for ${modified} paid-plan user(s)`);
     } catch (err) {
       console.error('[cron] Credit reset job failed:', err.message);
     }
