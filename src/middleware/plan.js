@@ -80,8 +80,9 @@ const resolvePlanId = (userOrPlanId) => {
 
   const mapped = LEGACY_PLANS[id] || id;
   if (mapped === 'trial') {
+    // A trial with no end date would otherwise never expire.
     const endsAt = typeof userOrPlanId === 'object' ? userOrPlanId?.trialEndsAt : null;
-    if (endsAt && new Date(endsAt).getTime() < Date.now()) return 'free';
+    if (!endsAt || new Date(endsAt).getTime() < Date.now()) return 'free';
   }
   return PLAN_CATALOG[mapped] ? mapped : DEFAULT_PLAN;
 };

@@ -206,7 +206,7 @@ const userSchema = new mongoose.Schema({
   timezone:         { type: String, default: null },
   // `pro`, `business` and `paid` are legacy ids kept so old accounts still
   // load; resolvePlanId() maps them onto the church catalog.
-  plan:             { type: String, enum: ['free', 'trial', 'starter', 'growth', 'pro', 'business', 'paid'], default: 'trial' },
+  plan:             { type: String, enum: ['free', 'trial', 'starter', 'growth', 'pro', 'business', 'paid'], default: 'free' },
   trialEndsAt:      { type: Date, default: null },
   billingCycle:     { type: String, enum: ['monthly', 'annual', null], default: null },
   modules:          { type: [String], default: ['sales'] },
